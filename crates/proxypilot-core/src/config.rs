@@ -45,6 +45,16 @@ pub const INTRANET_SUFFIXES: &[&str] = &["local", "lan", "internal", "intranet",
 const DIRECT_DOH: &str = "223.5.5.5";
 const REMOTE_DOH: &str = "1.1.1.1";
 
+/// Public IPv6 (global unicast), refused before the tunnel accepts the
+/// connection; see [`build_route_rules`]. Intranet IPv6 lies outside it.
+pub const PUBLIC_IPV6: &str = "2000::/3";
+
+/// How long the direct outbound waits for a server. sing-box's own default
+/// is 5 s; Windows gives up on its own after about 21 s. Since the tunnel has
+/// already told the app it is connected, a server that needed a lost SYN sent
+/// again would otherwise be cut off mid-request rather than just be slow.
+pub const DIRECT_CONNECT_TIMEOUT: &str = "20s";
+
 /// Where the core's Clash API listens. Loopback only, a fresh port and secret
 /// per run of the app, so other local programs cannot read the connection list.
 pub struct ClashApi {
@@ -134,6 +144,22 @@ pub fn build_route_rules(input: &BuildInput) -> Vec<Value> {
     // and a corporate VPN or the upstream client must not see its own
     // traffic come back through us.
     let mut rules = program_rules(&bypass_processes(input.direct_processes, input.upstream_owner), "direct", input.os);
+    // The adapter's IPv6 route tells apps that resolve names themselves
+    // (WeChat) that IPv6 works, though most networks here have none. The
+    // tunnel accepts every TCP connection before the server answers, so such
+    // an app thinks it is connected and fails only once it sends, e.g. an
+    // image. Refused here, ahead of sniff, the app gets a RST (ICMP
+    // unreachable for UDP) at once and moves to IPv4 as it would without us.
+    // DNS to an IPv6 server is left to hijack-dns. no_drop: otherwise sing-box
+    // turns to silent drops after 50 refusals in 30 s, and an app retrying a
+    // dead address makes that many.
+    rules.push(json!({
+        "type": "logical",
+        "mode": "and",
+        "rules": [{"ip_cidr": [PUBLIC_IPV6]}, {"port": [53], "invert": true}],
+        "action": "reject",
+        "no_drop": true,
+    }));
     rules.extend([
         json!({"action": "sniff"}),
         json!({"protocol": ["dns"], "action": "hijack-dns"}),
@@ -203,8 +229,10 @@ pub fn build_config(input: &BuildInput) -> Value {
         "auto_route": true,
         "strict_route": true,
         // "system" hands TCP to the kernel stack; "gvisor" reassembles every
-        // packet in userspace, which on Windows terminates each connection
-        // locally and hides real latency until the first data exchange.
+        // packet in userspace. Either way the tunnel completes the handshake
+        // itself before the server has answered (measured on Windows), which
+        // is why public IPv6 is refused ahead of sniff and the direct outbound
+        // waits as long as the system would.
         "stack": "system",
     });
     if input.os == Os::Windows {
@@ -216,7 +244,7 @@ pub fn build_config(input: &BuildInput) -> Value {
         "inbounds": [tun],
         // direct first: anything that names no detour uses the first outbound.
         "outbounds": [
-            {"type": "direct", "tag": "direct"},
+            {"type": "direct", "tag": "direct", "connect_timeout": DIRECT_CONNECT_TIMEOUT},
             proxy,
         ],
         "route": {
@@ -306,14 +334,51 @@ mod tests {
         let bypass = rules[0]["process_name"].as_array().unwrap();
         assert!(bypass.iter().any(|v| v == "aTrust.exe"));
         assert_eq!(bypass.last().unwrap(), "my-core.exe");
-        assert_eq!(rules[1]["action"], "sniff");
-        assert_eq!(rules[2]["action"], "hijack-dns");
-        assert_eq!(rules[3]["ip_cidr"][0], "10.0.0.0/8");
-        assert_eq!(rules[4]["ip_is_private"], true);
-        assert_eq!(rules[5]["outbound"], "direct");
-        assert_eq!(rules[6], json!({"process_name": ["codex.exe"], "outbound": "proxy"}));
-        assert_eq!(rules[7], json!({"domain_suffix": ["openai.com"], "outbound": "proxy"}));
-        assert_eq!(rules.len(), 8);
+        assert_eq!(rules[1]["action"], "reject");
+        assert_eq!(rules[2]["action"], "sniff");
+        assert_eq!(rules[3]["action"], "hijack-dns");
+        assert_eq!(rules[4]["ip_cidr"][0], "10.0.0.0/8");
+        assert_eq!(rules[5]["ip_is_private"], true);
+        assert_eq!(rules[6]["outbound"], "direct");
+        assert_eq!(rules[7], json!({"process_name": ["codex.exe"], "outbound": "proxy"}));
+        assert_eq!(rules[8], json!({"domain_suffix": ["openai.com"], "outbound": "proxy"}));
+        assert_eq!(rules.len(), 9);
+    }
+
+    /// The first 16 bits of an IPv6 CIDR, or None for IPv4.
+    fn ipv6_head(cidr: &str) -> Option<u16> {
+        let address: std::net::Ipv6Addr = cidr.split('/').next()?.parse().ok()?;
+        Some(address.segments()[0])
+    }
+
+    #[test]
+    fn public_ipv6_is_refused_before_the_tunnel_accepts_and_direct_waits_like_the_system() {
+        let (up, t, a) = (upstream(), targets(), api());
+        let config = build_config(&input(&up, &t, &a, DnsMode::Encrypted));
+        let rules = config["route"]["rules"].as_array().unwrap();
+        let reject = rules.iter().position(|rule| rule["action"] == "reject").unwrap();
+        let sniff = rules.iter().position(|rule| rule["action"] == "sniff").unwrap();
+        // Only rules ahead of sniff refuse before the handshake; after it the
+        // app has already been told it is connected.
+        assert!(reject < sniff);
+        assert_eq!(rules[0]["outbound"], "direct", "bypassed programs are never refused");
+        assert_eq!(
+            rules[reject],
+            json!({
+                "type": "logical", "mode": "and",
+                "rules": [{"ip_cidr": ["2000::/3"]}, {"port": [53], "invert": true}],
+                "action": "reject", "no_drop": true,
+            })
+        );
+        // 2000::/3 is every address whose top three bits are 001; no intranet
+        // range may fall inside it.
+        assert_eq!(ipv6_head(PUBLIC_IPV6), Some(0x2000));
+        for cidr in INTRANET_CIDRS {
+            if let Some(head) = ipv6_head(cidr) {
+                assert_ne!(head >> 13, 0b001, "{cidr} would be refused");
+            }
+        }
+        assert_eq!(config["outbounds"][0], json!({"type": "direct", "tag": "direct", "connect_timeout": "20s"}));
     }
 
     #[test]
@@ -347,7 +412,7 @@ mod tests {
         let mut built = input(&up, &t, &a, DnsMode::Encrypted);
         built.intranet_domains = &extra;
         let rules = build_route_rules(&built);
-        let suffixes = rules[5]["domain_suffix"].as_array().unwrap();
+        let suffixes = rules[6]["domain_suffix"].as_array().unwrap();
         assert_eq!(suffixes.iter().filter(|v| *v == "lan").count(), 1);
         assert_eq!(suffixes.last().unwrap(), "corp.example.cn");
     }
@@ -373,13 +438,15 @@ mod tests {
         let config = build_config(&built);
         assert!(config["inbounds"][0].get("interface_name").is_none());
         let rules = config["route"]["rules"].as_array().unwrap();
-        // Bypass first: names without .exe, then bundles by path, then sniff.
+        // Bypass first: names without .exe, then bundles by path, then the
+        // IPv6 refusal, then sniff.
         let names = rules[0]["process_name"].as_array().unwrap();
         assert!(names.iter().any(|v| v == "xray") && names.iter().all(|v| !v.as_str().unwrap().ends_with(".exe")));
         assert_eq!(names.last().unwrap(), "my-core");
         assert_eq!(rules[1]["outbound"], "direct");
         assert!(rules[1]["process_path_regex"].as_array().unwrap().iter().any(|v| v == r"(?i)/aTrust\.app/Contents/"));
-        assert_eq!(rules[2]["action"], "sniff");
+        assert_eq!(rules[2]["action"], "reject");
+        assert_eq!(rules[3]["action"], "sniff");
         let proxy: Vec<&Value> = rules.iter().filter(|rule| rule["outbound"] == "proxy").collect();
         assert_eq!(proxy[0], &json!({"process_name": ["codex"], "outbound": "proxy"}));
         assert_eq!(proxy[1], &json!({"process_path_regex": [r"(?i)/Cursor\.app/Contents/"], "outbound": "proxy"}));

@@ -86,14 +86,15 @@
 路由规则顺序，第一条命中的生效：
 
 1. 进程直连：永久直连名单 + 上游占用进程 → direct
-2. `sniff`
-3. DNS 协议 → `hijack-dns`
-4. 内网网段（10/8、172.16/12、192.168/16、169.254/16、127/8、100.64/10、fc00::/7、fe80::/10）→ direct
-5. `ip_is_private` → direct
-6. 内网域名后缀 → direct
-7. 选中的进程 → proxy
-8. 选中的域名后缀 → proxy
-9. final → direct
+2. 公网 IPv6（2000::/3，53 端口除外）→ `reject`，`no_drop` 开启（0.3.6 起，原因见下面的 IPv6 一段）
+3. `sniff`
+4. DNS 协议 → `hijack-dns`
+5. 内网网段（10/8、172.16/12、192.168/16、169.254/16、127/8、100.64/10、fc00::/7、fe80::/10）→ direct
+6. `ip_is_private` → direct
+7. 内网域名后缀 → direct
+8. 选中的进程 → proxy
+9. 选中的域名后缀 → proxy
+10. final → direct
 
 DNS 有两种模式，可以在设置里切换：
 
@@ -104,9 +105,12 @@ DNS 有两种模式，可以在设置里切换：
 
 IPv6：旧版 TUN 只有 IPv4 地址，IPv6 流量可能绕过 TUN。新版给 TUN 同时配置 IPv4 和 IPv6 地址，让 IPv6 也经过同一套规则。另外 DNS 使用 `ipv4_only` 策略，因为很多代理节点不支持 IPv6，被选中的连接如果拿到 IPv6 地址可能直接失败。这两点都要在 Phase 0 验证。
 
+0.3.6 起，公网 IPv6 在 `sniff` 之前直接拒绝。起因：TUN 的 IPv6 默认路由让自己解析域名的程序（比如微信）以为本机能走 IPv6，而这里多数网络没有 IPv6。TUN 又会在服务器回应之前就替它完成 TCP 握手（Windows 上实测，`stack: system` 也是这样），程序以为连上了，发数据时才被断开，微信第一次发图片就失败。按 sing-box 文档，`sniff` 之前的 `reject` 在连接建立前回 TCP RST（UDP 回 ICMP 不可达），程序会马上改用 IPv4，和不开本工具时一样。`no_drop` 要开：否则 30 秒内拒绝满 50 次后，sing-box 改成悄悄丢包，程序会干等。53 端口放过，DNS 仍由 `hijack-dns` 处理。内网 IPv6（fc00::/7、fe80::/10）不在 2000::/3 里。代价是有 IPv6 的网络上，直连也只用 IPv4。
+
 其它：
 
 - MTU 1400，`stack: system`，`auto_route` 和 `strict_route` 开启，网卡名 `ProxyPilot`。参数和原因延续旧版。
+- 直连出站 `connect_timeout` 20 秒（0.3.6 起）。sing-box 默认 5 秒，而 TUN 已经告诉程序连上了，5 秒一到程序会看到连接中途断开；Windows 自己连接放弃大约要 21 秒，20 秒和不开本工具时接近。
 - 开启 Clash API，只监听 127.0.0.1 的随机端口，带随机密钥，每次启动重新生成。用于读取实时连接，不对外暴露。
 - 日志级别默认 `warn`，避免把用户访问的每个域名写进磁盘；排障时可以在设置里临时改成 `info`。
 
